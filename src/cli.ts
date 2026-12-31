@@ -1,11 +1,9 @@
 #!/usr/bin/env node
-import { access } from "node:fs/promises";
-import { delimiter } from "node:path";
 import { Command } from "commander";
-import { chromium } from "playwright";
 import { SetpointEngine } from "./engine.js";
 import { createRuntime } from "./factory.js";
-import { initConfig, loadConfig, type SetpointConfig } from "./config.js";
+import { initConfig, loadConfig } from "./config.js";
+import { runDoctorChecks } from "./doctor.js";
 import { formatRunSnapshot, loadRunSnapshot, watchRun } from "./inspect.js";
 import { startRunUi } from "./ui.js";
 
@@ -79,67 +77,7 @@ program
   .description("Validate local Setpoint prerequisites")
   .option("-c, --config <path>", "config path", "setpoint.yaml")
   .action(async ({ config: configPath }) => {
-    const checks: Array<[string, boolean, string]> = [];
-    let config: SetpointConfig | null = null;
-    try {
-      config = await loadConfig(configPath);
-    } catch (e) {
-      checks.push([
-        "config",
-        false,
-        e instanceof Error && e.message.startsWith("ENOENT")
-          ? `${configPath} not found (run \`setpoint init\`)`
-          : e instanceof Error
-            ? e.message
-            : String(e),
-      ]);
-      for (const [name, ok, detail] of checks) console.log(`${ok ? "✓" : "✗"} ${name}: ${detail}`);
-      process.exitCode = 1;
-      return;
-    }
-
-    checks.push([
-      "coder agent",
-      await commandExists(config.agent.command),
-      `${config.agent.command} on PATH`,
-    ]);
-
-    if (config.models.provider === "openai") {
-      checks.push([
-        config.models.api_key_env,
-        Boolean(process.env[config.models.api_key_env]),
-        `environment variable ${config.models.api_key_env}`,
-      ]);
-    } else {
-      const evaluatorCommands = new Set<string>([
-        config.models.command ?? config.agent.command,
-        ...Object.values(config.models.profiles)
-          .map((profile) => profile.command)
-          .filter((command): command is string => Boolean(command)),
-      ]);
-      for (const command of evaluatorCommands) {
-        checks.push([
-          "reasoning agent",
-          await commandExists(command),
-          `${command} on PATH (fresh definer/judge/jury sessions)`,
-        ]);
-      }
-    }
-
-    if (config.observer.type === "browser") {
-      let browserExists = false;
-      try {
-        await access(chromium.executablePath());
-        browserExists = true;
-      } catch {
-        browserExists = false;
-      }
-      checks.push([
-        "chromium",
-        browserExists,
-        browserExists ? "Playwright Chromium installed" : "run: npx playwright install chromium",
-      ]);
-    }
+    const checks = await runDoctorChecks(configPath);
     for (const [name, ok, detail] of checks) console.log(`${ok ? "✓" : "✗"} ${name}: ${detail}`);
     if (checks.some(([, ok]) => !ok)) process.exitCode = 1;
   });
@@ -147,25 +85,3 @@ program.parseAsync(process.argv).catch((error) => {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 });
-async function commandExists(command: string): Promise<boolean> {
-  if (command.includes("/") || command.includes("\\")) {
-    try {
-      await access(command);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  const path = process.env.PATH ?? "";
-  const suffixes = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
-  for (const dir of path.split(delimiter))
-    for (const suffix of suffixes) {
-      try {
-        await access(`${dir}/${command}${suffix}`);
-        return true;
-      } catch {
-        /* command not found in this directory */
-      }
-    }
-  return false;
-}
